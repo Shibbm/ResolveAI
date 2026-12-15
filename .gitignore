@@ -1,0 +1,22 @@
+# secrets
+.env
+.streamlit/secrets.toml
+
+# python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.ipynb_checkpoints/
+.pytest_cache/
+
+# trained artifacts (re-created by `python -m src.train`)
+model.pkl
+models/*.pkl
+models/faiss/
+
+# runtime data
+data/tickets.db
+data/raw/
+*.log
+.DS_Store

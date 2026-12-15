@@ -1,0 +1,34 @@
+# ResolveAI - tested with Python 3.12 / 3.13
+# (Streamlit Cloud: choose Python 3.12 in "Advanced settings")
+
+# --- Core / data ---
+numpy==2.5.5
+pandas==3.1.2
+scipy==1.18.1
+joblib==1.6.0
+python-dotenv==1.2.4
+datasets==5.2.0            # Hugging Face: tweet_eval + clinc_oos
+
+# --- Classical ML + explainability ---
+scikit-learn==1.10.0
+xgboost==3.4.1
+shap==0.54.1
+matplotlib==3.11.2
+seaborn==0.13.2
+
+# --- Embeddings + vector search (RAG) ---
+sentence-transformers==6.3.0
+faiss-cpu==1.16.1
+
+# --- LLM ---
+google-genai==3.9.0
+
+# --- Backend + frontend ---
+fastapi==0.168.0
+uvicorn[standard]==0.57.0
+httpx==0.29.0
+streamlit==1.68.0
+plotly==7.2.0
+
+# --- Tests ---
+pytest

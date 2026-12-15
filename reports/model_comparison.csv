@@ -1,0 +1,10 @@
+task,model,accuracy,precision_macro,recall_macro,f1_macro,roc_auc_ovr,train_seconds
+category,Logistic Regression,0.9821,0.9833,0.983,0.983,0.9998,4.0
+category,Random Forest,0.9702,0.9729,0.9696,0.9706,0.9994,1.5
+category,XGBoost,0.9722,0.975,0.9726,0.9734,0.9994,22.7
+priority,Logistic Regression,0.8373,0.7995,0.8002,0.7995,0.9268,7.6
+priority,Random Forest,0.8353,0.8034,0.7736,0.7804,0.935,2.1
+priority,XGBoost,0.8571,0.8252,0.8097,0.8146,0.9389,25.0
+sentiment,Logistic Regression,0.9048,0.9284,0.9157,0.9218,0.9861,10.8
+sentiment,Random Forest,0.9167,0.9378,0.9208,0.9287,0.9846,7.3
+sentiment,XGBoost,0.9226,0.9417,0.9334,0.9374,0.9857,105.3
