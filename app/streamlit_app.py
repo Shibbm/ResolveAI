@@ -16,8 +16,9 @@ v2 upgrade
     * If the dataset / model is unavailable the app never crashes: it falls back to the local
       repo data and finally to a rule-based classifier.
     * Agent assignment (Rahul / Priya / Aman / Neha), status (Open / In Progress / Resolved),
-      filters, and a "Submit Real Ticket" form. Live tickets are kept in st.session_state and
-      saved to data/live_tickets.json, so assignments survive reruns and page refreshes.
+      filters, and a "Submit Real Ticket" form. Only tickets submitted through the form are live
+      tickets (no simulated data). They are kept in st.session_state and saved to
+      data/live_tickets.json, so assignments survive reruns and page refreshes.
  
 Author: Shivam Singh Chauhan
 """
@@ -444,15 +445,6 @@ def get_engine():
         return None
  
  
-@st.cache_resource
-def get_simulator():
-    try:
-        from src.pipeline import TicketSimulator
-        return TicketSimulator()
-    except Exception:  # noqa: BLE001
-        return None
- 
- 
 class Backend:
     def __init__(self):
         self.api = API_URL
@@ -478,22 +470,6 @@ class Backend:
         except Exception as exc:  # noqa: BLE001
             print(f"[streamlit] analyze failed -> fallback: {exc}")
         return None
- 
-    def analyze_fast(self, text, customer_id=None, source="simulation"):
-        try:
-            if self.api:
-                import httpx
-                return httpx.get(f"{self.api}/simulate", timeout=60).json()
-            if self.eng is not None:
-                r = self.eng.analyze(text, customer_id, use_llm=False, explain=False, similar=False, source=source)
-                return {k: r[k] for k in ("ticket_text", "customer_id", "category", "priority", "sentiment",
-                                          "language")} | {"fraud": r["fraud"]["label"],
-                                                          "escalation": r["escalation"]["label"]}
-        except Exception as exc:  # noqa: BLE001
-            print(f"[streamlit] fast analyze failed -> fallback: {exc}")
-        f = fraud_check(text)
-        return {"ticket_text": text, "customer_id": customer_id, "category": "", "priority": "", "sentiment": "",
-                "language": "", "fraud": f["label"], "escalation": "NORMAL"}
  
     def ask(self, q):
         try:
@@ -610,7 +586,8 @@ def _load_live_tickets() -> list[dict]:
         if LIVE_TICKETS_PATH.exists():
             data = json.loads(LIVE_TICKETS_PATH.read_text(encoding="utf-8"))
             if isinstance(data, list):
-                return data
+                # only real tickets submitted through the customer form are kept
+                return [t for t in data if isinstance(t, dict) and t.get("source") == "Customer form"]
     except Exception:  # noqa: BLE001
         pass
     return []
@@ -665,6 +642,10 @@ def assign_ticket(ticket_id: str, agent: str, status: str) -> None:
         if t["id"] == ticket_id:
             t["agent"], t["status"] = agent, status
             t["updated"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            if status == "Resolved" and not t.get("resolved"):
+                t["resolved"] = t["updated"]
+            elif status != "Resolved":
+                t.pop("resolved", None)
     _save_live_tickets()
  
  
@@ -678,16 +659,34 @@ RAG + Gemini auto-replies · Fraud blocking · Auto-escalation · Agent assignme
  
 stats = backend.stats()
 live_all = st.session_state["live_tickets"]
-k1, k2, k3, k4, k5 = st.columns(5)
-kpi(k1, "Total Tickets", f"{stats.get('total_tickets', 0) + len(live_all):,}")
-kpi(k2, "🔴 HIGH Priority", f"{stats.get('high_priority', 0) + sum(t['priority'] == 'High' for t in live_all):,}")
-kpi(k3, "🚨 Fraud Detected", f"{stats.get('fraud_detected', 0) + sum(t['fraud'] != 'SAFE' for t in live_all):,}")
-kpi(k4, "⏱ Avg Resolution", f"{stats.get('avg_resolution_hours', '-')} h")
-kpi(k5, "⬆ Escalated", f"{stats.get('escalated', 0) + sum(t['escalation'] != 'NORMAL' for t in live_all):,}")
  
-root = english_root_cause(stats, live_all)
+def avg_resolution_hours(tickets: list[dict]) -> str:
+    hrs = []
+    for t in tickets:
+        if t.get("status") == "Resolved" and t.get("resolved"):
+            try:
+                d = datetime.fromisoformat(t["resolved"]) - datetime.fromisoformat(t["created"])
+                hrs.append(d.total_seconds() / 3600)
+            except Exception:  # noqa: BLE001
+                pass
+    return f"{np.mean(hrs):.1f}" if hrs else "-"
+ 
+ 
+# KPIs count only REAL tickets (submitted through the customer form)
+k1, k2, k3, k4, k5 = st.columns(5)
+kpi(k1, "Total Tickets", f"{len(live_all):,}")
+kpi(k2, "🔴 HIGH Priority", f"{sum(t['priority'] == 'High' for t in live_all):,}")
+kpi(k3, "🚨 Fraud Detected", f"{sum(t['fraud'] != 'SAFE' for t in live_all):,}")
+_avg_res = avg_resolution_hours(live_all)
+kpi(k4, "⏱ Avg Resolution", f"{_avg_res} h" if _avg_res != "-" else "-")
+kpi(k5, "⬆ Escalated", f"{sum(t['escalation'] != 'NORMAL' for t in live_all):,}")
+ 
+root = english_root_cause({}, live_all)
+# always render one element here, so the tabs below keep their position and the selected tab
+# does not jump back to the first tab after a ticket is submitted
+root_box = st.empty()
 if root:
-    st.markdown(f'<div class="root">📌 Root cause: {root}</div>', unsafe_allow_html=True)
+    root_box.markdown(f'<div class="root">📌 Root cause: {root}</div>', unsafe_allow_html=True)
  
 if ticket_model.get("mode") == "ml":
     m = ticket_model["metrics"]
@@ -699,8 +698,8 @@ if ticket_model.get("mode") == "ml":
 else:
     st.warning("ML model unavailable - using rule-based fallback. " + ticket_model.get("error", ""))
  
-tab1, tab5, tab2, tab3, tab4 = st.tabs(["🎫 Analyze Ticket", "🎟 Live Tickets & Agents", "📡 Live Simulation",
-                                        "📚 Ask Policy (RAG)", "📊 Analytics & Models"])
+tab1, tab5, tab3, tab4 = st.tabs(["🎫 Analyze Ticket", "🎟 Live Tickets & Agents", "📚 Ask Policy (RAG)",
+                                  "📊 Analytics & Models"])
  
 # ---------------------------------------------------------------------------
 # TAB 1 - Analyze
@@ -841,14 +840,24 @@ with tab1:
                     st.markdown('<div class="sec">⚠ Urgent words</div>', unsafe_allow_html=True)
                     st.markdown(" ".join(badge(w, "HIGH") for w in res["urgent_words"]), unsafe_allow_html=True)
  
-    counts = unify_counts(stats.get("category_counts", {}))
+    counts: dict = {}
     for t in live_all:
         counts[t["category"]] = counts.get(t["category"], 0) + 1
-    st.plotly_chart(category_bar(counts), use_container_width=True)
+    if counts:
+        st.plotly_chart(category_bar(counts), use_container_width=True)
+    else:
+        st.caption("Tickets by category: the chart appears once customers submit tickets in Live Tickets.")
  
 # ---------------------------------------------------------------------------
 # TAB 5 - Live tickets: submit real ticket + assign agent + filters
 # ---------------------------------------------------------------------------
+def _ticket_num(tid: str) -> int:
+    try:
+        return int(str(tid).split("-")[1])
+    except (IndexError, ValueError):
+        return -1
+ 
+ 
 with tab5:
     st.markdown("#### 🎟 Live Tickets")
     f_left, f_right = st.columns(2, gap="large")
@@ -864,6 +873,7 @@ with tab5:
             else:
                 tk = add_live_ticket(name, issue)
                 st.session_state["just_added"] = tk["id"]
+                st.session_state["selected_ticket_id"] = tk["id"]   # new ticket is pre-selected for assignment
                 st.rerun()
         if st.session_state.get("just_added"):
             tk = next((t for t in st.session_state["live_tickets"] if t["id"] == st.session_state["just_added"]),
@@ -880,43 +890,50 @@ with tab5:
         st.markdown('<div class="sec">👤 Assign Agent</div>', unsafe_allow_html=True)
         tickets = st.session_state["live_tickets"]
         if not tickets:
-            st.info("No live tickets yet. Submit a ticket or start the live simulation.")
+            st.info("No live tickets yet. Submit a ticket using the customer form.")
         else:
-            ids = [t["id"] for t in tickets]
             by_id = {t["id"]: t for t in tickets}
-            sel = st.selectbox("Ticket", ids, format_func=lambda i: f"{i} · {by_id[i]['name']} · "
-                                                                    f"{by_id[i]['issue'][:45]} "
-                                                                    f"[{by_id[i]['agent']} / {by_id[i]['status']}]")
-            a1, a2 = st.columns(2)
+            ids = sorted(by_id, key=_ticket_num, reverse=True)          # newest first
+            # keep the selected ticket across reruns (it was being reset to the top ticket before)
+            if st.session_state.get("selected_ticket_id") not in by_id:
+                st.session_state["selected_ticket_id"] = ids[0]
+            sel = st.selectbox("Ticket", ids, key="selected_ticket_id",
+                               format_func=lambda i: f"{i} · {by_id[i]['name']} · {by_id[i]['issue'][:55]}")
             cur = by_id[sel]
-            agent = a1.selectbox("Agent", AGENTS, index=AGENTS.index(cur["agent"]) if cur["agent"] in AGENTS else 0)
-            status = a2.selectbox("Status", STATUSES, index=STATUSES.index(cur["status"])
-                                  if cur["status"] in STATUSES else 0)
+            a1, a2 = st.columns(2)
+            # per-ticket widget keys -> dropdowns always show the selected ticket's current values
+            agent = a1.selectbox("Agent", AGENTS, key=f"agent_for_{sel}",
+                                 index=AGENTS.index(cur["agent"]) if cur["agent"] in AGENTS else 0)
+            status = a2.selectbox("Status", STATUSES, key=f"status_for_{sel}",
+                                  index=STATUSES.index(cur["status"]) if cur["status"] in STATUSES else 0)
             if st.button("✅ Assign", type="primary", use_container_width=True):
                 assign_ticket(sel, agent, status)
-                st.toast(f"{sel} assigned to {agent} · {status}", icon="✅")
-                st.rerun()
+                st.session_state["assign_msg"] = f"{sel} assigned to {agent} · {status}"
+                st.rerun()                                              # selection stays on `sel`
+            if st.session_state.get("assign_msg"):
+                st.success(st.session_state.pop("assign_msg"), icon="✅")
  
     tickets = st.session_state["live_tickets"]
     s1, s2, s3, s4 = st.columns(4)
-    kpi(s1, "Live Tickets", len(tickets))
+    kpi(s1, "Total", len(tickets))
     kpi(s2, "Open", sum(t["status"] == "Open" for t in tickets))
     kpi(s3, "In Progress", sum(t["status"] == "In Progress" for t in tickets))
     kpi(s4, "Resolved", sum(t["status"] == "Resolved" for t in tickets))
  
     st.markdown('<div class="sec">Filters</div>', unsafe_allow_html=True)
-    g1, g2, g3 = st.columns([2, 2, 1])
+    g1, g2 = st.columns(2)
     agent_f = g1.selectbox("Filter by agent", ["All"] + AGENTS + ["Unassigned"], key="flt_agent")
     status_f = g2.selectbox("Filter by status", ["All"] + STATUSES, key="flt_status")
-    show_sim = g3.toggle("Show simulated", value=True, key="flt_sim")
-    view = [t for t in tickets
-            if (agent_f == "All" or t["agent"] == agent_f) and (status_f == "All" or t["status"] == status_f)
-            and (show_sim or t.get("source") != "Simulation")]
-    if view:
+    view = sorted((t for t in tickets
+                   if (agent_f == "All" or t["agent"] == agent_f) and (status_f == "All" or t["status"] == status_f)),
+                  key=lambda t: _ticket_num(t["id"]), reverse=True)
+    if not tickets:
+        st.info("No live tickets yet. Submit a ticket using the customer form.")
+    elif view:
         vdf = pd.DataFrame(view)[["id", "name", "issue", "category", "priority", "sentiment", "agent", "status",
-                                  "fraud", "escalation", "created", "source"]]
+                                  "fraud", "escalation", "created"]]
         vdf.columns = ["ID", "Name", "Issue", "Category", "Priority", "Sentiment", "Agent", "Status", "Fraud",
-                       "Escalation", "Created", "Source"]
+                       "Escalation", "Created"]
         colors = {"High": "#7f1d1d", "Medium": "#713f12", "Low": "#14532d",
                   "Open": "#1e3a8a", "In Progress": "#713f12", "Resolved": "#14532d"}
         styled = vdf.style.map(lambda v: f"background-color: {colors[v]}" if v in colors else "",
@@ -926,72 +943,6 @@ with tab5:
                            "resolveai_live_tickets.csv", "text/csv")
     else:
         st.info("No tickets match the selected filters.")
- 
-# ---------------------------------------------------------------------------
-# TAB 2 - Live simulation (new ticket every 5 seconds)
-# ---------------------------------------------------------------------------
-with tab2:
-    st.markdown("#### <span class='dot'></span> Live support inbox", unsafe_allow_html=True)
-    st.caption("A new ticket arrives every 5 seconds (real support queries + Hinglish + Hindi). The ML model "
-               "classifies it, fraud is blocked and repeat customers are escalated. Simulated tickets also "
-               "appear in Live Tickets, where they can be assigned to an agent.")
-    live_on = st.toggle("▶ Start live simulation", value=False)
-    if "feed" not in st.session_state:
-        st.session_state["feed"] = []
- 
-    @st.fragment(run_every=5 if live_on else None)
-    def live_feed():
-        if live_on:
-            sim = get_simulator()
-            if sim is not None:
-                t = sim.next()
-            else:
-                pool = SAMPLES.values()
-                t = {"ticket_text": list(pool)[np.random.randint(len(SAMPLES))],
-                     "customer_id": f"CUST{np.random.randint(2000, 9000)}"}
-            r = backend.analyze_fast(t["ticket_text"], t["customer_id"])
-            p = predict_ticket(t["ticket_text"])
-            r["category"], r["priority"], r["sentiment"] = (p["category"]["label"], p["priority"]["label"],
-                                                            p["sentiment"]["label"])
-            if "FRAUD" in r["fraud"]:
-                r["priority"] = "High"
-            if not r.get("language"):
-                r["language"] = "-"
-            st.session_state["feed"].insert(0, r)
-            st.session_state["feed"] = st.session_state["feed"][:40]
-            add_live_ticket(t["customer_id"], t["ticket_text"], source="Simulation")
-        feed = st.session_state["feed"]
-        s = backend.stats()
-        lt = st.session_state["live_tickets"]
-        a, b, c, d = st.columns(4)
-        kpi(a, "Total Tickets", f"{s.get('total_tickets', 0) + len(lt):,}")
-        kpi(b, "🔴 HIGH Priority", f"{s.get('high_priority', 0) + sum(x['priority'] == 'High' for x in lt):,}")
-        kpi(c, "🚨 Fraud Detected", f"{s.get('fraud_detected', 0) + sum(x['fraud'] != 'SAFE' for x in lt):,}")
-        kpi(d, "📡 Live this session", f"{len(feed)}")
-        if not feed:
-            st.info("Toggle **Start live simulation** to stream tickets.")
-            return
-        n = feed[0]
-        pr = n["priority"]
-        extra = (badge("🚨 FRAUD / SCAM - BLOCK", "fraud") if "FRAUD" in n["fraud"] else "") + \
-                (badge("⬆ ESCALATE TO MANAGER", "esc") if "ESCALATE" in n["escalation"] else "")
-        st.markdown(f'<div class="card live"><div class="sec">New ticket · {n["customer_id"]}</div>'
-                    f'<div style="color:#f8fafc;font-size:1.05rem;margin:6px 0 10px 0">“{n["ticket_text"]}”</div>'
-                    f'{badge(n["category"], "cat")}{badge(pr.upper(), PRIO_CSS.get(pr, "neu"))}'
-                    f'{badge(n["sentiment"], SENT_CSS.get(n["sentiment"], "Neutral"))}'
-                    f'{badge(n["language"], "neu")}{extra}</div>', unsafe_allow_html=True)
-        lc, rc = st.columns([3, 2])
-        with lc:
-            df = pd.DataFrame(feed)[["customer_id", "ticket_text", "category", "priority", "sentiment",
-                                     "language", "fraud", "escalation"]]
-            st.dataframe(df, use_container_width=True, height=330, hide_index=True)
-        with rc:
-            cnt = pd.Series([x["category"] for x in lt]).value_counts().to_dict() if lt else unify_counts(
-                s.get("category_counts", {}))
-            st.plotly_chart(category_bar(cnt, height=330, title="Live tickets by category"),
-                            use_container_width=True, key=f"live_{len(feed)}")
- 
-    live_feed()
  
 # ---------------------------------------------------------------------------
 # TAB 3 - Ask the policy (RAG)
